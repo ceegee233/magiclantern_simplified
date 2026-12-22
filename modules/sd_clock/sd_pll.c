@@ -157,7 +157,7 @@ unsigned int init_SD_PLL(void)
 {
     // Only enable on tested cams.
     // Probably works on all D4 cams with SD slot.
-    if (!is_camera("1100D", "*") && !is_camera("60D", "*"))
+    if (!is_camera("1100D", "*") && !is_camera("60D", "*") && !is_camera("600D", "1.0.2"))
         return 0;
 
     SD_initialised = (MEM(CLOCK_SD_PLL_ADDR) == SD_PLL_STOCK);

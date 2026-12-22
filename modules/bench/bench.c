@@ -64,6 +64,13 @@ static struct menu_entry bench_menu[] =
                         .help = "Experiment for finding optimal write buffer sizes.",
                         .help2 = "Results saved in BENCH.LOG."
                     },
+                    {
+                        .name = "WaveSoft-style SD bench (16MB/2MB)",
+                        .select = run_in_separate_task,
+                        .priv = waveref_bench_task,
+                        .help = "Reconstruction of the WaveSoft SD harness: 16 MB file,\n2 MB chunks, interleaved W/R, millisecond timing.\nDiagnostic build ML600D-SDOC03-BENCH.",
+                        .help2 = "Run alongside Quick R/W (16MB/1GB) on the same card+clock\nto isolate the 41.7 vs 34 MB/s harness gap. Ref @96MHz: R397/W384 ms."
+                    },
                     MENU_EOL,
                 },
             },

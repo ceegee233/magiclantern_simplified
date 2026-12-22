@@ -163,7 +163,12 @@ static CONFIG_INT("raw.d4.soft.preview", d4_soft_preview_mode, 1);
 #define PREVIEW_HACKED (preview_mode == 3)
 
 static CONFIG_INT("raw.warm.up", warm_up, 0);
-static CONFIG_INT("raw.use.srm.memory", use_srm_memory, 1);
+/* ML600D-LJ92-01: SRM defaults OFF for this experimental build. Operator physical
+ * finding 2026-12-23: SRM ON shows a persistent startup "Busy" message; SRM OFF
+ * eliminates it (corroborates ML600D-PERF01-F1 root cause). The option remains
+ * user-selectable (Prefs -> Raw video -> "Use SRM memory"); existing ML configs
+ * that explicitly stored a value still honour it. */
+static CONFIG_INT("raw.use.srm.memory", use_srm_memory, 0);
 static CONFIG_INT("raw.small.hacks", small_hacks, 1);
 
 static CONFIG_INT("raw.h264.proxy", h264_proxy_menu, 0);

@@ -1,6 +1,8 @@
 #include "sd_pll.h"
 #include "module.h"
 #include "dryos.h"
+#include "config.h"
+#include "notify_box.h"
 
 // We don't know how to access SD UHS modes on Digic 4 cams,
 // but it is possible to change what we believe is the PLL clock
@@ -47,6 +49,15 @@
 #define CLOCK_SELECT_48MHz 0x03000000
 #define CLOCK_DEVICE_SD 0x10000000 // "SD/MMC clock 2"
 #define SD_PLL_STOCK 0x54fc8
+
+// Clock select mux bits [25:24] - same bits as CLOCK_SELECT_48MHz, used as an
+// explicit clear+set mask (WaveSoft pr292 sd_overclock.c pattern).
+#define CLOCK_SELECT_MASK 0x03000000
+
+// Post-apply integrity verification constants, from WaveSoft pr292
+// sd_overclock.c (physically proven on 600D 1.0.2).
+#define SDCLK_VERIFY_FILE "ML/SDOCLK.TMP"
+#define SDCLK_VERIFY_SIZE 512
 
 static bool SD_initialised = false;
 
@@ -112,30 +123,94 @@ static struct menu_entry SD_PLL_menu[] = {
         .max     = COUNT(SD_PLL_values) - 1,
         .choices = CHOICES("48 MHz (stock)", "72 MHz", "96 MHz"),
         .update  = SD_PLL_update,
-        .help    = "SD bus clock. Applied at module load; restart to take effect"
+        .help    = "SD bus clock. Applied at boot; restart to take effect"
     },
 };
 
-// sets the PLL clock MMIO with appropriate magic value, from mode
+// sets the PLL clock MMIO with appropriate magic value, from mode.
+// Sequence faithfully follows WaveSoft pr292 sd_overclock.c::sdclk_apply,
+// physically proven on 600D 1.0.2: gate off -> settle -> PLL write with dummy
+// readback -> explicit mux clear+set -> gate on -> settle. The settle delays
+// and the dummy read give the PLL re-lock margin the simplified single
+// critical-section version lacked (see research/600D/ML600D_PERF01_AUDIT.md
+// section 6, ML600D-SDOC02 patch P1).
 static void set_SD_PLL_clock(uint32_t mode)
 {
     if (mode >= COUNT(SD_PLL_values))
         return;
 
-    uint32_t old_int = cli();
+    uint32_t irq = cli();
     // disable SD clock
     MEM(CLOCK_CONTROL_ADDR) &= ~CLOCK_DEVICE_SD;
+    sei(irq);
+    msleep(1);
 
+    irq = cli();
     // adjust clock params
     MEM(CLOCK_SD_PLL_ADDR) = SD_PLL_values[mode];
-    MEM(CLOCK_SELECT_ADDR) = MEM(CLOCK_SELECT_ADDR) | CLOCK_SELECT_48MHz;
-
+    (void)MEM(CLOCK_SD_PLL_ADDR); // dummy read: flush the write before re-gating
+    // Faithful to Canon's sd_set_bus_clock_mode: explicit clear+set of the mux bits
+    MEM(CLOCK_SELECT_ADDR) = (MEM(CLOCK_SELECT_ADDR) & ~CLOCK_SELECT_MASK) | CLOCK_SELECT_48MHz;
     // enable SD clock
     MEM(CLOCK_CONTROL_ADDR) |= CLOCK_DEVICE_SD;
-    sei(old_int);
+    sei(irq);
+    msleep(2);
 }
 
-// Attempt to apply whatever clock is selected in prefs menu
+static inline uint8_t sd_clock_pattern_byte(int i)
+{
+    return (uint8_t)((i * 17) ^ 0xA5);
+}
+
+// Post-apply verification: write then read back a 512-byte pattern.
+// Exercises both directions at the new clock; cannot pass on cached data.
+// Port of WaveSoft pr292 sd_overclock.c::sdclk_verify.
+// buf must be SDCLK_VERIFY_SIZE bytes from fio_malloc: card I/O wants DMA-able
+// memory (fio_malloc returns uncacheable DMA-capable memory).
+static int sd_clock_verify(void *buf)
+{
+    uint8_t *p = (uint8_t *)buf;
+
+    for (int i = 0; i < SDCLK_VERIFY_SIZE; i++)
+        p[i] = sd_clock_pattern_byte(i);
+
+    FIO_RemoveFile(SDCLK_VERIFY_FILE);
+
+    FILE *f = FIO_CreateFile(SDCLK_VERIFY_FILE);
+    if (!f)
+        return 0;
+    int w = FIO_WriteFile(f, p, SDCLK_VERIFY_SIZE);
+    FIO_CloseFile(f);
+    if (w != SDCLK_VERIFY_SIZE)
+    {
+        FIO_RemoveFile(SDCLK_VERIFY_FILE);
+        return 0;
+    }
+
+    f = FIO_OpenFile(SDCLK_VERIFY_FILE, O_RDONLY | O_SYNC);
+    if (!f)
+        return 0;
+    memset(p, 0, SDCLK_VERIFY_SIZE);
+    int r = FIO_ReadFile(f, p, SDCLK_VERIFY_SIZE);
+    FIO_CloseFile(f);
+    FIO_RemoveFile(SDCLK_VERIFY_FILE);
+
+    if (r != SDCLK_VERIFY_SIZE)
+        return 0;
+
+    // Compare against the generator rather than a second buffer, so the
+    // read-back costs no extra memory.
+    for (int i = 0; i < SDCLK_VERIFY_SIZE; i++)
+        if (p[i] != sd_clock_pattern_byte(i))
+            return 0;
+    return 1;
+}
+
+// Attempt to apply whatever clock is selected in prefs menu.
+// WaveSoft pr292 pattern: get the verification buffer before touching the
+// clock (without a way to verify, a broken overclock is indistinguishable
+// from a working one, so the clock is left alone entirely); verify after
+// apply; revert to stock on failure.
 static void apply_selected_clock(void)
 {
     if (!SD_initialised)
@@ -148,9 +223,37 @@ static void apply_selected_clock(void)
     if (SD_PLL_clock_choice == 0)
         return;
 
+    void *buf = fio_malloc(SDCLK_VERIFY_SIZE);
+    if (!buf)
+    {
+        printf("sd_clock: no memory for verification - clock left at stock.\n");
+        return;
+    }
+
     set_SD_PLL_clock(SD_PLL_clock_choice);
 
-    // SJE TODO do filesystem data roundtrip tests here
+    int ok = sd_clock_verify(buf);
+    fio_free(buf);
+
+    if (!ok)
+    {
+        // Verification failed: put the clock back and clear the setting so it
+        // does not retry every boot.
+        set_SD_PLL_clock(0);
+        SD_PLL_clock_choice = 0;
+        config_save();
+        NotifyBox(5000, "SD frequency: verify failed.\nRestored to 48 MHz (stock).");
+    }
+}
+
+// WaveSoft pr292 sd_overclock_task: do not touch the SD clock while DryOS is
+// still configuring the card - that hangs. Defer the first apply by 1500 ms in
+// a task instead of applying from module init. Stack 0x1000 / priority 0x1e
+// match WaveSoft's documented choices (task body does FIO + NotifyBox).
+static void sd_clock_apply_task(void *unused)
+{
+    msleep(1500);
+    apply_selected_clock();
 }
 
 unsigned int init_SD_PLL(void)
@@ -164,6 +267,8 @@ unsigned int init_SD_PLL(void)
 
     menu_add("Prefs", SD_PLL_menu, COUNT(SD_PLL_menu));
 
-    apply_selected_clock();
+    // Defer the apply to a delayed task (WaveSoft pr292 pattern): module init
+    // runs too early - DryOS may still be configuring the card.
+    ASSERT(((uint32_t)task_create("sd_clock_apply", 0x1e, 0x1000, sd_clock_apply_task, NULL) & 1) == 0);
     return 0;
 }

@@ -2035,3 +2035,11 @@ void engio_write(uint32_t* reg_list)
     if (!(MEM(0xC0400008) & 0x2)) return; // this routine requires LCLK enabled
     _engio_write(reg_list);
 }
+
+/* ML600D-CR203: cross-module diagnostic counters.
+ * Both silent.mo and mlv_lite.mo compile lossless.c and both call
+ * lossless_init(); keeping the id-0 RD1 hardware-completion count in core
+ * means every instance bumps one single word regardless of module load
+ * order. Diagnostic builds only; unused on every other camera. */
+uint32_t ml_cr203_shared[4];
+/* [0] = genuine RD1 complete IRQs seen via the TTJ id-0 slot */

@@ -4,6 +4,7 @@
 #include "raw.h"
 #include "edmac.h"
 #include "timer.h"
+#include <fio-ml.h>   /* ML600D-CR203: FIO_* card-dump route (module pattern, cf. lua) */
 
 struct TwoInTwoOutLosslessPath_args
 { 
@@ -59,9 +60,173 @@ static struct LockEntry * TTL_ResLock_shared = 0;   /* DIGIC 4; see lossless_ini
 static struct semaphore * lossless_sem = 0;
 static int verbose = 0;
 
+/* ML600D-CR203: compression qualification counters (diagnostic build only).
+ *
+ * Modules compile camera-independently (no CONFIG_600D in module builds), so
+ * this code is compiled everywhere but ACTIVATED ONLY at runtime on 600D 1.0.2
+ * (cr203_enabled, set in lossless_init; DIGIC 4 required). On any other
+ * camera it is dormant: counters stay zero, no behaviour changes.
+ *
+ * Aggregates only - one increment per transaction, no per-pixel work. The id-4
+ * attribution flag is written from the completion CBR, which on DIGIC 4 runs in
+ * IRQ context; single-word increments there are accepted for this diagnostic
+ * build (a torn count would show up as an obvious outlier, never as a hang).
+ *
+ * Operator directive 2026-12-23 (EXP-CR203-E1 approval): the objective is to
+ * CHARACTERISE the native compression lifecycle, NOT to assume RD1 completion
+ * represents completed encoding. rd1_hw counts RD1 (input-feed) EDMAC complete
+ * IRQ arrivals only and must NOT be classified as encoder completion; the
+ * encoder-completion evidence is the id-4/EOI/WR1-progress/retirement timing
+ * family (hist_d_* below). The stall detector and recording behaviour are
+ * preserved unchanged (counters only).
+ *
+ * Counter semantics after the CR203 correction (see
+ * research/600D/ML600D_CR203_NATIVE_COMPLETION_QUALIFICATION.md):
+ *   - id-4 fires BOTH for genuine WR1-pop completion and for the software
+ *     stall detector (TTL_stall_cbr -> wr1_pop_fn -> JpCoreCompleteCBR chain),
+ *     so id4_calls alone does NOT prove hardware completion.
+ *   - rd1_hw_complete counts genuine RD1 complete-IRQ arrivals observed via
+ *     the TTJ id-0 slot (chained to Canon's default handler).
+ *   - frames_ok requires a positive output size; timeouts/dups/mismatches are
+ *     counted separately so the qualification targets map 1:1 onto numbers. */
+struct cr203_stats
+{
+    uint32_t attempts;          /* once() entries (incl. -3 retries) */
+    uint32_t frames_ok;         /* positive output size returned to caller */
+    uint32_t id4_calls;         /* LosslessCompleteCBR invocations (all sources) */
+    uint32_t id4_genuine;       /* id-4 with no software kick in this txn */
+    uint32_t id4_soft;          /* id-4 attributed to the stall detector */
+    uint32_t soft_kicks;        /* TTL_stall_cbr firings (timeout detector) */
+    uint32_t timeouts;          /* take_semaphore timeouts */
+    uint32_t id4_dup_late;      /* id-4 arriving with no txn in flight */
+    uint32_t size_mismatch;     /* native pos vs EDMAC-reported size differ */
+    uint32_t id4_no_rd1;        /* id-4 arrived with no RD1 completion in txn */
+    uint32_t rd1_after_id4;     /* RD1 completion arriving after id-4, same txn */
+    uint32_t eoi_seen;          /* txns where the stall scan saw EOI */
+    uint32_t stall_txns;        /* txns with >=1 stall-detector tick */
+    uint32_t err_counts[9];     /* index = -res for res in -1..-8 */
+    uint32_t backlog_max;       /* max compression_pending_jobs observed */
+    uint32_t backlog_sum;
+    uint32_t backlog_n;
+    uint32_t since_dump;
+    /* log2-microsecond latency histograms: 0=<1us .. 23=>=8M us */
+    uint32_t hist_res[24];      /* resource acquisition (entry -> prepared) */
+    uint32_t hist_enc[24];      /* encoder wait (StartJpCore -> sem/drain) */
+    uint32_t hist_ret[24];      /* hardware retirement (sem -> TTL_Stop done) */
+    uint32_t hist_tot[24];      /* total transaction (entry -> TTL_Finish) */
+    /* lifecycle inter-event deltas (log2 us; see dump legend). These answer
+     * "can RD1 completion contribute to event-driven completion without
+     * premature output retirement?": compare d_rd1_id4 / d_rd1_ret against
+     * the EOI / WR1-progress / stall families. */
+    uint32_t hist_d_rd1_id4[24];     /* first RD1 complete -> id-4 */
+    uint32_t hist_d_rd1_ret[24];     /* first RD1 complete -> TTL_Stop */
+    uint32_t hist_d_eoi_id4[24];     /* first EOI seen -> id-4 */
+    uint32_t hist_d_wr1prog_id4[24]; /* last WR1 progress seen -> id-4 */
+    uint32_t hist_d_stall_id4[24];   /* first stall tick -> id-4 */
+    uint32_t hist_d_stall_ret[24];   /* first stall tick -> TTL_Stop */
+};
+static struct cr203_stats cr203;
+
+/* per-transaction attribution state */
+static volatile int cr203_txn_active;   /* 1 between StartJpCore and TTL_Finish */
+static volatile int cr203_soft;         /* 1 once the stall detector kicked */
+static volatile int cr203_id4_this_txn; /* id-4 already counted for this txn */
+static volatile int cr203_wait_active;  /* inside take_semaphore window */
+static volatile int cr203_pos_at_complete; /* WR1 pos published by native CBR */
+
+/* per-transaction lifecycle event timestamps (us; 0 = not yet this txn).
+ * Written from IRQ/timer context (id-0 handler, completion CBR, stall tick);
+ * single-word stores, same acceptance as the counter increments above. */
+static volatile uint32_t cr203_t_rd1_first;     /* first RD1 complete IRQ */
+static volatile uint32_t cr203_t_id4;           /* id-4 arrival */
+static volatile uint32_t cr203_t_stall_first;   /* first stall-detector tick */
+static volatile uint32_t cr203_t_wr1_last_prog; /* last WR1 progress (500us tick) */
+static volatile uint32_t cr203_t_eoi_first;     /* first EOI seen (500us tick) */
+
+/* strict 600D gate: set once in lossless_init (is_camera("600D","1.0.2") and
+ * DIGIC 4). Other DIGIC 4 bodies (60D, 1100D, 5D2, ...) keep every counter
+ * dark and pay zero timing overhead. */
+static int cr203_enabled;
+
+/* shared with every other module instance via core (src/debug.c) */
+extern uint32_t ml_cr203_shared[4];
+
+/* Canon's default id-0 slot handler on 600D 1.0.2 (verified CR203; chained so
+ * behaviour is preserved). Slot table literal 0xA668: id-0 handler/arg at
+ * +0x14/+0x18. */
+#define CR203_DEFAULT_SLOT_HANDLER ((void *) (uintptr_t) 0xFF2FD29C)
+static void (*cr203_slot0_chain)(void *);
+
+static inline int cr203_bucket(uint32_t us)
+{
+    int b = 0;
+    while (b < 23 && (us >>= 1)) b++;
+    return b > 23 ? 23 : b;
+}
+
+static inline void cr203_hist(uint32_t * hist, uint32_t us)
+{
+    hist[cr203_bucket(us)]++;
+}
+
+static uint32_t cr203_pctl(const uint32_t * hist, uint32_t total, uint32_t pct)
+{
+    if (!total) return 0;
+    uint32_t want = (total * pct + 99) / 100;
+    uint32_t acc = 0;
+    for (int b = 0; b < 24; b++)
+    {
+        acc += hist[b];
+        if (acc >= want)
+            return hist[b] ? (1u << b) : (1u << b); /* lower edge of bucket */
+    }
+    return 1u << 23;
+}
+
+/* Genuine RD1 complete-IRQ observer: chained TTJ id-0 slot handler.
+ * Runs in IRQ context; counts and chains to Canon's handler. */
+static void LosslessRd1CompleteCounter(void * arg)
+{
+    (void) arg;
+    ml_cr203_shared[0]++;
+    /* lifecycle: RD1 (input-feed) completion is NOT encoder completion; record
+     * its arrival relative to id-4 within the transaction */
+    if (cr203_enabled && cr203_txn_active)
+    {
+        if (!cr203_t_rd1_first)
+            cr203_t_rd1_first = get_us_clock();
+        if (cr203_t_id4)
+            cr203.rd1_after_id4++;
+    }
+    if (cr203_slot0_chain)
+        cr203_slot0_chain(arg);
+}
+
+static int TTL_wr1_pos(void);
+
 static void LosslessCompleteCBR()
 {
 //    DryosDebugMsg(0, 0, "LosslessCompleteCBR\n");
+    /* ML600D-CR203: id-4 attribution. On DIGIC 4 this fires BOTH from the
+     * genuine WR1-pop completion chain and from the software stall detector's
+     * TTL_JpCoreCompleteCBR call (CR203 correction); cr203_soft distinguishes
+     * the two. Also capture the WR1 position at completion - compared against
+     * the post-pop EDMAC-reported size in once(). */
+    cr203.id4_calls++;
+    cr203_pos_at_complete = TTL_wr1_pos();
+    if (cr203_enabled)
+    {
+        cr203_t_id4 = get_us_clock();
+        if (!cr203_t_rd1_first)
+            cr203.id4_no_rd1++;
+    }
+    if (!cr203_txn_active)
+        cr203.id4_dup_late++;
+    else if (cr203_soft)
+        cr203.id4_soft++;
+    else if (!cr203_id4_this_txn)
+        cr203.id4_genuine++;
+    cr203_id4_this_txn = 1;
     give_semaphore(lossless_sem);
 }
 
@@ -101,6 +266,138 @@ static void (*TTL_JpCoreCompleteCBR)(void * TTL_Args, int size, int, int) = NULL
 static int (*TTL_ResourcesBusy)(void * ResLock) = NULL;
 
 #define TTL_IS_DIGIC4       (TTL_StartJpCore != NULL)
+
+/* ML600D-CR203 diagnostic entry points (strict 600D 1.0.2 gate via
+ * cr203_enabled; see banner at top of file for counter semantics). Placed
+ * after TTL_IS_DIGIC4.
+ *
+ * Output route: core-proven primitives only - printf (console) and the ML
+ * FIO file API (card). NO newlib fprintf/fopen: those pull _impure_ptr,
+ * which core does not export and the TCC loader would refuse to resolve.
+ * The card copy is the operator evidence route (screen + card, AGENTS.md 4). */
+#define CR203_DUMP_LINE 256
+
+static void cr203_emit_line(FILE *fp, const char *line)
+{
+    printf("%s", line);
+    if (fp)
+        FIO_WriteFile(fp, line, strlen(line));
+}
+
+static void cr203_dump_body(FILE *fp)
+{
+    char line[CR203_DUMP_LINE];
+
+    snprintf(line, sizeof(line),
+             "[CR203] lifecycle: rd1=RD1 input-feed complete IRQ, NOT encoder completion; "
+             "d_* deltas: first-RD1/EOI/last-WR1prog/first-stalltick -> id-4 or TTL_Stop; "
+             "wr1prog/eoi resolution 500us stall tick\n");
+    cr203_emit_line(fp, line);
+    snprintf(line, sizeof(line),
+             "[CR203] attempts=%u frames_ok=%u rd1_hw=%u id4=%u genuine=%u soft=%u "
+             "softkicks=%u timeouts=%u dup_late=%u size_mm=%u no_rd1=%u rd1_late=%u "
+             "eoi=%u stall_tx=%u\n",
+             cr203.attempts, cr203.frames_ok, ml_cr203_shared[0],
+             cr203.id4_calls, cr203.id4_genuine, cr203.id4_soft,
+             cr203.soft_kicks, cr203.timeouts, cr203.id4_dup_late, cr203.size_mismatch,
+             cr203.id4_no_rd1, cr203.rd1_after_id4, cr203.eoi_seen, cr203.stall_txns);
+    cr203_emit_line(fp, line);
+
+    for (int i = 1; i <= 8; i++)
+        if (cr203.err_counts[i])
+        {
+            snprintf(line, sizeof(line), "[CR203]   err(-%d)=%u\n", i, cr203.err_counts[i]);
+            cr203_emit_line(fp, line);
+        }
+
+    if (cr203.backlog_n)
+    {
+        snprintf(line, sizeof(line), "[CR203] backlog: max=%u avg=%u.%02u (n=%u)\n",
+                 cr203.backlog_max,
+                 cr203.backlog_sum / cr203.backlog_n,
+                 (cr203.backlog_sum * 100 / cr203.backlog_n) % 100,
+                 cr203.backlog_n);
+        cr203_emit_line(fp, line);
+    }
+
+    static const char * const names[4] = { "res_us", "enc_us", "ret_us", "tot_us" };
+    for (int h = 0; h < 4; h++)
+    {
+        const uint32_t * hist = (h == 0) ? cr203.hist_res : (h == 1) ? cr203.hist_enc
+                              : (h == 2) ? cr203.hist_ret : cr203.hist_tot;
+        uint32_t total = cr203.attempts;
+        if (!total)
+        {
+            snprintf(line, sizeof(line), "[CR203] %s: (empty)\n", names[h]);
+            cr203_emit_line(fp, line);
+            continue;
+        }
+        snprintf(line, sizeof(line), "[CR203] %s: n=%u p50<%uus p99<%uus\n", names[h], total,
+                 (unsigned) cr203_pctl(hist, total, 50),
+                 (unsigned) cr203_pctl(hist, total, 99));
+        cr203_emit_line(fp, line);
+        for (int b = 0; b < 24; b++)
+            if (hist[b])
+            {
+                snprintf(line, sizeof(line), "[CR203]   %s[%02d] %8u  (>=%uu s)\n",
+                         names[h], b, hist[b], 1u << b);
+                cr203_emit_line(fp, line);
+            }
+    }
+
+    /* lifecycle inter-event delta families */
+    static const char * const dnames[6] = {
+        "d_rd1_id4", "d_rd1_ret", "d_eoi_id4",
+        "d_wr1prog_id4", "d_stall_id4", "d_stall_ret" };
+    const uint32_t * dh[6] = {
+        cr203.hist_d_rd1_id4, cr203.hist_d_rd1_ret, cr203.hist_d_eoi_id4,
+        cr203.hist_d_wr1prog_id4, cr203.hist_d_stall_id4, cr203.hist_d_stall_ret };
+    for (int h = 0; h < 6; h++)
+    {
+        uint32_t n = 0;
+        for (int b = 0; b < 24; b++)
+            n += dh[h][b];
+        if (!n)
+        {
+            snprintf(line, sizeof(line), "[CR203] %s: (empty)\n", dnames[h]);
+            cr203_emit_line(fp, line);
+            continue;
+        }
+        snprintf(line, sizeof(line), "[CR203] %s: n=%u p50<%uus p99<%uus\n", dnames[h], n,
+                 (unsigned) cr203_pctl(dh[h], n, 50),
+                 (unsigned) cr203_pctl(dh[h], n, 99));
+        cr203_emit_line(fp, line);
+        for (int b = 0; b < 24; b++)
+            if (dh[h][b])
+            {
+                snprintf(line, sizeof(line), "[CR203]   %s[%02d] %8u  (>=%uu s)\n",
+                         dnames[h], b, dh[h][b], 1u << b);
+                cr203_emit_line(fp, line);
+            }
+    }
+}
+
+void lossless_diag_dump(void)
+{
+    if (!cr203_enabled)
+        return;
+    /* append mode keeps every dump across reboots; NULL on failure ->
+     * console-only degradation */
+    FILE *fp = FIO_CreateFileOrAppend("A:/ML/CR203-DUMP.TXT");
+    cr203_dump_body(fp);
+    if (fp)
+        FIO_CloseFile(fp);
+}
+
+void lossless_diag_note_backlog(int pending)
+{
+    if (!cr203_enabled)
+        return;
+    cr203.backlog_n++;
+    cr203.backlog_sum += (uint32_t) pending;
+    if ((uint32_t) pending > cr203.backlog_max)
+        cr203.backlog_max = (uint32_t) pending;
+}
 
 #define TTL_D4_TICK_US      500     /* how often the completion detector looks */
 #define TTL_D4_EOI_QUIET_US 500     /* unmoved this long with EOI = finished */
@@ -210,14 +507,32 @@ static void TTL_stall_cbr(int last_expiry, void * priv)
     uint32_t now = get_us_clock();
     int pos = TTL_wr1_pos();
 
+    if (cr203_enabled && !cr203_t_stall_first)
+    {
+        cr203_t_stall_first = now;
+        cr203.stall_txns++;
+    }
+
     if (pos != TTL_stall_pos)
     {
         TTL_stall_pos = pos;
         TTL_stall_time = now;
+        if (cr203_enabled)
+            cr203_t_wr1_last_prog = now;
     }
     else if (pos && now - TTL_stall_time >= TTL_D4_EOI_QUIET_US
              && d4_lj92_eoi_end(TTL_stall_out, pos, TTL_D4_EOI_WINDOW))
     {
+        /* ML600D-CR203: software-triggered completion through the native chain.
+         * Flag BEFORE the call: the chain synchronously reaches LosslessCompleteCBR
+         * (id-4), which attributes via cr203_soft. */
+        if (cr203_enabled && !cr203_t_eoi_first)
+        {
+            cr203_t_eoi_first = now;
+            cr203.eoi_seen++;
+        }
+        cr203.soft_kicks++;
+        cr203_soft = 1;
         TTL_JpCoreCompleteCBR(&TTL_Args, pos, 0, 0);
         return;
     }
@@ -472,6 +787,33 @@ int lossless_init()
     /* optionally initialize the decompression routines */
     decompress_init();
 
+    /* strict 600D 1.0.2 gate for every counter (set before any transaction) */
+    cr203_enabled = TTL_IS_DIGIC4 && is_camera("600D", "1.0.2");
+
+    /* ML600D-CR203: observe genuine RD1 hardware completion (EDMAC complete IRQ)
+     * through the TTJ id-0 slot. Chain to whatever handler Canon currently holds
+     * (default 0xFF2FD29C) so behaviour is preserved; refuse to touch the slot
+     * if it holds anything unexpected. Slot table = literal 0xA668 (CR203 §1.1).
+     * Strictly gated to 600D 1.0.2 - other cameras keep Canon's slot untouched. */
+    if (is_camera("600D", "1.0.2") && TTL_RegisterCBR)
+    {
+        volatile uint32_t * slots = (volatile uint32_t *) (uintptr_t) 0xA668;
+        uint32_t h = slots[0x14 / 4];
+        uint32_t a = slots[0x18 / 4];
+        if (h == 0 || h == (uint32_t) (uintptr_t) CR203_DEFAULT_SLOT_HANDLER)
+        {
+            cr203_slot0_chain = (h == 0)
+                ? CR203_DEFAULT_SLOT_HANDLER
+                : (void (*)(void *)) (uintptr_t) h;
+            TTL_RegisterCBR(0, LosslessRd1CompleteCounter, (void *) (uintptr_t) a);
+            printf("[CR203] id-0 RD1 completion counter armed (chained %08X, arg %08X)\n", h, a);
+        }
+        else
+        {
+            printf("[CR203] id-0 slot holds unexpected handler %08X - counter NOT armed\n", h);
+        }
+    }
+
     /* return 1 if everything looks alright */
     return TTL_Start && lossless_sem && TTL_ResLock;
 }
@@ -635,6 +977,15 @@ static int lossless_compress_raw_rectangle_once(
     if (!TTL_ResLock || !lossless_sem || !TTL_Start)
         return -1;
 
+    /* ML600D-CR203: runtime-gated timing (600D 1.0.2 only, see cr203_enabled) */
+    const int cr203_on = cr203_enabled;
+    uint32_t t_entry = 0, t_lock = 0, t_done = 0, t_stop = 0, t_fin = 0;
+    if (cr203_on)
+    {
+        t_entry = get_us_clock();
+        cr203.attempts++;
+    }
+
     d4_geometry_for_width(&geo, width, height, src_width);
     width = geo.width;
 
@@ -686,6 +1037,9 @@ static int lossless_compress_raw_rectangle_once(
     struct LockEntry * lock = TTL_ResLock;
     int lock_retries = 0;
 
+    if (cr203_on)
+        t_lock = get_us_clock();
+
     if (TTL_ResourcesBusy)
     {
         const int max_retries = TTL_IS_DIGIC4 ? 8 : 0;
@@ -722,6 +1076,9 @@ static int lossless_compress_raw_rectangle_once(
         TTL_d4_restore_prepare_list();
         return -5;
     }
+
+    if (cr203_on)
+        cr203_hist(cr203.hist_res, get_us_clock() - t_lock);
 
     if (TTL_IS_DIGIC4)
     {
@@ -847,6 +1204,20 @@ static int lossless_compress_raw_rectangle_once(
                            (void *)(intptr_t) ++TTL_stall_gen);
     }
 
+
+    if (cr203_on)
+    {
+        cr203_soft = 0;
+        cr203_id4_this_txn = 0;
+        cr203_wait_active = 1;
+        cr203_txn_active = 1;
+        cr203_t_rd1_first = 0;
+        cr203_t_id4 = 0;
+        cr203_t_stall_first = 0;
+        cr203_t_wr1_last_prog = 0;
+        cr203_t_eoi_first = 0;
+    }
+
     /* this starts the EDmac channels; on DIGIC 4 the configuring half already ran */
     (TTL_IS_DIGIC4 ? TTL_StartJpCore : TTL_Start)(&TTL_Args);
 
@@ -864,10 +1235,26 @@ static int lossless_compress_raw_rectangle_once(
         take_semaphore(lossless_sem, 1);
     }
 
+    if (cr203_on)
+    {
+        t_done = get_us_clock();
+        cr203_hist(cr203.hist_enc, t_done - start_time);
+        if (err)
+            cr203.timeouts++;
+        cr203_wait_active = 0;
+    }
+
     /* DIGIC 4 reports size nowhere: Finish only unlocks, and the completion CBR
      * publishes the pointer from just before the pop. Read WR1 while the channel
      * is still programmed. */
     uint32_t output_size = (TTL_IS_DIGIC4 && !err) ? TTL_wr1_pos() : 0;
+
+    /* native (pos handed to JpCoreCompleteCBR at detection) vs EDMAC-reported
+     * (WR1 pointer read after the pop) output size */
+    if (cr203_on && !err && output_size > 0 && cr203_soft
+        && (int) output_size != cr203_pos_at_complete)
+        cr203.size_mismatch++;
+
 
     if (verbose >= 2)
     {
@@ -881,7 +1268,32 @@ static int lossless_compress_raw_rectangle_once(
     if (TTL_IS_DIGIC4)
         TTL_d4_lv_restore();
 
+    if (cr203_on)
+        t_stop = get_us_clock();
+
     TTL_Finish(lock, &TTL_Args, &output_size);
+
+    if (cr203_on)
+    {
+        t_fin = get_us_clock();
+        cr203_txn_active = 0;
+        cr203_hist(cr203.hist_ret, t_stop - t_done);
+        cr203_hist(cr203.hist_tot, t_fin - t_entry);
+        /* lifecycle inter-event deltas (both endpoints set within this txn) */
+        if (cr203_t_rd1_first && cr203_t_id4)
+            cr203_hist(cr203.hist_d_rd1_id4, cr203_t_id4 - cr203_t_rd1_first);
+        if (cr203_t_rd1_first && t_stop)
+            cr203_hist(cr203.hist_d_rd1_ret, t_stop - cr203_t_rd1_first);
+        if (cr203_t_eoi_first && cr203_t_id4)
+            cr203_hist(cr203.hist_d_eoi_id4, cr203_t_id4 - cr203_t_eoi_first);
+        if (cr203_t_wr1_last_prog && cr203_t_id4)
+            cr203_hist(cr203.hist_d_wr1prog_id4, cr203_t_id4 - cr203_t_wr1_last_prog);
+        if (cr203_t_stall_first && cr203_t_id4)
+            cr203_hist(cr203.hist_d_stall_id4, cr203_t_id4 - cr203_t_stall_first);
+        if (cr203_t_stall_first && t_stop)
+            cr203_hist(cr203.hist_d_stall_ret, t_stop - cr203_t_stall_first);
+    }
+
 
     /* Prepare-list pointer is restored after Start on the success path; keep the
      * restore here so early returns after a patched Prepare cannot leak it. */
@@ -935,6 +1347,16 @@ int lossless_compress_raw_rectangle(
     {
         res = lossless_compress_raw_rectangle_once(
             dst_suite, src, src_width, src_x, src_y, width, height);
+    }
+
+    if (cr203_enabled)
+    {
+        if (res > 0)
+            cr203.frames_ok++;
+        else if (res >= -8)
+            cr203.err_counts[-res]++;
+        if (++cr203.since_dump >= 500)
+            lossless_diag_dump();
     }
 
     return res;

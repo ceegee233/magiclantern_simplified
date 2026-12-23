@@ -43,4 +43,14 @@ int lossless_decompress_raw(
     int output_bpp
 );
 
+/* --- ML600D-CR203 native-completion diagnostics (600D 1.0.2 only) ---
+ * Aggregate counters and log2-microsecond latency histograms; no behavioural
+ * change. Sample the in-flight compression-job backlog from the caller side
+ * (mlv_lite) and dump the full table at record stop.
+ *
+ * Modules compile camera-independently, so these are compiled everywhere but
+ * are runtime-gated to 600D 1.0.2 inside lossless.c (no-ops elsewhere). */
+void lossless_diag_note_backlog(int pending_jobs);
+void lossless_diag_dump(void);
+
 #endif

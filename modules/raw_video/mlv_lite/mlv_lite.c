@@ -2897,6 +2897,10 @@ static void compress_task()
         {
             /* stop_recording (or end of idle measure) */
 
+            /* ML600D-CR203: final diagnostic dump of the compression
+             * qualification counters (runtime no-op off 600D 1.0.2) */
+            lossless_diag_dump();
+
             compress_out_suite_reset();
 
             if (OUTPUT_COMPRESSION == 0)
@@ -2920,6 +2924,9 @@ static void compress_task()
             continue;
 
         int fullsize_index = msg >> 16;
+
+        /* ML600D-CR203: sample the in-flight compression backlog per job */
+        lossless_diag_note_backlog((int) compression_pending_jobs);
 
         /* we must receive a slot marked as "capturing in progress" */
         ASSERT(slots[slot_index].status == SLOT_CAPTURING);

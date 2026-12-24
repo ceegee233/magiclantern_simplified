@@ -3697,8 +3697,13 @@ static void cr204_emit_stop_block(void)
         return;
     char line[192];
     int l;
+    /* ML600D-CR203-FIX05: DryOS vsnprintf returns the UNTRUNCATED length; the
+     * FIX04 build wrote that many bytes and ran past line[] on the over-long
+     * legend line (stack garbage in the dump). Clamp to the buffer, and keep
+     * every format well under sizeof(line). */
     #define CR204_EMIT(fmt, ...) do { \
         l = snprintf(line, sizeof(line), fmt "\n", ## __VA_ARGS__); \
+        if (l > (int)sizeof(line) - 1) l = (int)sizeof(line) - 1; \
         if (l > 0) FIO_WriteFile(xf, line, l); \
     } while (0)
     cr204.queue_after = MOD(writing_queue_tail - writing_queue_head, COUNT(writing_queue));
@@ -3715,7 +3720,8 @@ static void cr204_emit_stop_block(void)
                cr204.size_limit, cr204.spanning, cr204.chunk);
     CR204_EMIT("[CR203-STOP] bytes_total=%d bytes_chunk=%d speed=%d wr_ms=%d idle_ms=%d",
                cr204.bytes_total, cr204.bytes_chunk, cr204.speed, cr204.wr_ms, cr204.idle_ms);
-    CR204_EMIT("[CR203-STOP] legend reason: 1=normal-stop 2=buffer-full 3=write-fail 4=emergency 5=file-create-fail 6=fps-zero 7=lv-lost; bf_src: 1=compression-fault 2=edmac-timeout 3=no-free-slot; w_fail: 1/2/4/5=chunk-create/hdr paths 3=card-full-short-write");
+    CR204_EMIT("[CR203-STOP] legend reason: 1=normal-stop 2=buffer-full 3=write-fail 4=emergency 5=file-create-fail 6=fps-zero 7=lv-lost");
+    CR204_EMIT("[CR203-STOP] legend bf_src: 1=compression-fault 2=edmac-timeout 3=no-free-slot; w_fail: 1/2/4/5=chunk paths 3=card-full-short-write");
     #undef CR204_EMIT
     lossless_diag_close_append(xf);
 }
@@ -3767,6 +3773,11 @@ void raw_video_rec_task(uint32_t card_index)
 
         /* globals - updated by vsync hook */
         NO_THREAD_SAFETY_CALL(init_vsync_vars)();
+
+        /* ML600D-CR203-FIX05: per-session reset of the stop-cause record
+         * (observation only; the cumulative compression stats live in
+         * lossless.c and are intentionally kept across sessions) */
+        memset(&cr204, 0, sizeof(cr204));
 
         /* globals - updated by RawRecTask or shared */
         for (int t = 0; t < CARD_COUNT; ++t) {

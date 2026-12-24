@@ -2897,9 +2897,12 @@ static void compress_task()
         {
             /* stop_recording (or end of idle measure) */
 
-            /* ML600D-CR203: final diagnostic dump of the compression
-             * qualification counters (runtime no-op off 600D 1.0.2) */
-            lossless_diag_dump();
+            /* ML600D-CR203-FIX01: the full diagnostic dump moved OUT of this
+             * task (0x1000 stack; printf/FIO there fail silently - console is
+             * compiled out). Keep only the cheap counter here; the auto-dump
+             * now runs from record-stop context (see stop_recording) and can
+             * be triggered manually from the menu. */
+            lossless_diag_note_stop();
 
             compress_out_suite_reset();
 
@@ -4083,6 +4086,21 @@ abort_and_check_early_stop:
         printf("Could not stop compression task.\n");
     }
 
+    /* ML600D-CR203-FIX01: automatic diagnostic export, moved from compress_task
+     * (4 KB stack, silent-failure risk) into this record-stop context where FIO
+     * and NotifyBox are proven. Jobs are fully drained above, so the counters
+     * are quiescent. Explicit on-screen outcome; no behavioural change to the
+     * recording pipeline. */
+    if (lossless_diag_armed())
+    {
+        int cr203_st = lossless_diag_export();
+        if (cr203_st == 1)
+            NotifyBox(3000, "CR203 dump written: A:/ML/CR203-DUMP.TXT (attempts %u, stop_msgs %u)",
+                      lossless_diag_attempts(), lossless_diag_stop_msgs());
+        else if (cr203_st == 0)
+            NotifyBox(6000, "CR203 dump FAILED: cannot open A:/ML/CR203-DUMP.TXT");
+    }
+
     set_recording_custom(CUSTOM_RECORDING_NOT_RECORDING);
 
     if (!RECORDING_H264 && card_index == 0)
@@ -4298,6 +4316,20 @@ static MENU_UPDATE_FUNC(raw_playback_update)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Record a video clip first.");
 }
 
+static MENU_SELECT_FUNC(cr203_export_menu)
+{
+    /* ML600D-CR203-FIX01: manual diagnostic export, independent of recording.
+     * Runs in menu (main-task) context: printf/FIO/NotifyBox all proven here. */
+    int st = lossless_diag_export();
+    if (st == 1)
+        NotifyBox(4000, "CR203 dump written: A:/ML/CR203-DUMP.TXT (attempts %u, stop_msgs %u)",
+                  lossless_diag_attempts(), lossless_diag_stop_msgs());
+    else if (st == 0)
+        NotifyBox(6000, "CR203 dump FAILED: cannot open A:/ML/CR203-DUMP.TXT");
+    else
+        NotifyBox(4000, "CR203 diagnostics not armed on this camera");
+}
+
 static struct menu_entry raw_video_menu[] =
 {
     {
@@ -4458,6 +4490,16 @@ static struct menu_entry raw_video_menu[] =
                 .help   = "Plots the EDMAC read/write pointers within the source raw buffer.",
                 .help2  = "If green (RD) is always above red (WR), it's safe to use single-buffering.",
                 .advanced = 1,
+            },
+            {
+                .name = "CR203 diagnostics",
+                .select = cr203_export_menu,
+                .icon_type = IT_ACTION,
+                .help = "ML600D-CR203: write the compression diagnostic counters to A:/ML/CR203-DUMP.TXT now.",
+                .help2 = "Manual export, independent of recording. The dump shows attempts,"
+                         " stop-message count and lifecycle histograms.\n"
+                         "On 600D 1.0.2 the boot shows 'CR203 diagnostics ARMED' and every"
+                         " clean record stop reports written/failed on screen.",
             },
             {
                 .name = "Playback",
@@ -4937,6 +4979,11 @@ static unsigned int raw_rec_init()
             output_format = 0; // plain 14-bit, no lossless support here
         }
     }
+    /* ML600D-CR203-FIX01: positive on-camera confirmation that the diagnostic
+     * is armed in THIS module instance (600D 1.0.2 only; silent.mo instance
+     * does not announce). Same init context as the warm-up NotifyBox below. */
+    if (lossless_diag_armed())
+        NotifyBox(4000, "CR203 diagnostics ARMED (600D 1.0.2)");
 
     menu_add("Movie", raw_video_menu, COUNT(raw_video_menu));
 

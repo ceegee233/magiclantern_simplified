@@ -5,6 +5,7 @@
 #include "edmac.h"
 #include "timer.h"
 #include <fio-ml.h>   /* ML600D-CR203: FIO_* card-dump route (module pattern, cf. lua) */
+#include "lossless.h" /* ML600D-CR203-FIX01: diag export API (lossless_diag_export & co) */
 
 struct TwoInTwoOutLosslessPath_args
 { 
@@ -133,6 +134,9 @@ static volatile int cr203_soft;         /* 1 once the stall detector kicked */
 static volatile int cr203_id4_this_txn; /* id-4 already counted for this txn */
 static volatile int cr203_wait_active;  /* inside take_semaphore window */
 static volatile int cr203_pos_at_complete; /* WR1 pos published by native CBR */
+/* ML600D-CR203-FIX01: record-stop messages actually processed by compress_task.
+ * Lets a dump discriminate "stop hook never ran" from "export failed". */
+static volatile uint32_t cr203_stop_msgs;
 
 /* per-transaction lifecycle event timestamps (us; 0 = not yet this txn).
  * Written from IRQ/timer context (id-0 handler, completion CBR, stall tick);
@@ -296,11 +300,12 @@ static void cr203_dump_body(FILE *fp)
     snprintf(line, sizeof(line),
              "[CR203] attempts=%u frames_ok=%u rd1_hw=%u id4=%u genuine=%u soft=%u "
              "softkicks=%u timeouts=%u dup_late=%u size_mm=%u no_rd1=%u rd1_late=%u "
-             "eoi=%u stall_tx=%u\n",
+             "eoi=%u stall_tx=%u stop_msgs=%u since_dump=%u\n",
              cr203.attempts, cr203.frames_ok, ml_cr203_shared[0],
              cr203.id4_calls, cr203.id4_genuine, cr203.id4_soft,
              cr203.soft_kicks, cr203.timeouts, cr203.id4_dup_late, cr203.size_mismatch,
-             cr203.id4_no_rd1, cr203.rd1_after_id4, cr203.eoi_seen, cr203.stall_txns);
+             cr203.id4_no_rd1, cr203.rd1_after_id4, cr203.eoi_seen, cr203.stall_txns,
+             cr203_stop_msgs, cr203.since_dump);
     cr203_emit_line(fp, line);
 
     for (int i = 1; i <= 8; i++)
@@ -379,14 +384,53 @@ static void cr203_dump_body(FILE *fp)
 
 void lossless_diag_dump(void)
 {
+    lossless_diag_export();
+}
+
+/* ---- ML600D-CR203-FIX01: observable, context-safe diagnostic export ----
+ * The original auto-dump ran inside compress_task, whose stack is 0x1000 (4 KB,
+ * mlv_lite.c task_create) and whose only observed trigger was the record-stop
+ * message; a stack-tight printf/FIO path there fails SILENTLY (console is
+ * compiled out). The export is now callable from a proven context (menu /
+ * record-stop task) and reports its own outcome. Semantics unchanged: append
+ * mode, A:/ML/CR203-DUMP.TXT, console-only degradation on FIO failure. */
+
+int lossless_diag_armed(void)
+{
+    return cr203_enabled;
+}
+
+uint32_t lossless_diag_attempts(void)
+{
+    return cr203.attempts;
+}
+
+uint32_t lossless_diag_stop_msgs(void)
+{
+    return cr203_stop_msgs;
+}
+
+/* called by the compress_task stop branch (cheap: one counter, no printf/FIO) */
+void lossless_diag_note_stop(void)
+{
+    if (cr203_enabled)
+        cr203_stop_msgs++;
+}
+
+/* returns: -1 = not armed on this camera, 0 = armed but FIO open failed
+ * (console-only degradation), 1 = dump written to A:/ML/CR203-DUMP.TXT */
+int lossless_diag_export(void)
+{
     if (!cr203_enabled)
-        return;
+        return -1;
     /* append mode keeps every dump across reboots; NULL on failure ->
      * console-only degradation */
     FILE *fp = FIO_CreateFileOrAppend("A:/ML/CR203-DUMP.TXT");
     cr203_dump_body(fp);
-    if (fp)
-        FIO_CloseFile(fp);
+    if (!fp)
+        return 0;
+    FIO_CloseFile(fp);
+    return 1;
 }
 
 void lossless_diag_note_backlog(int pending)

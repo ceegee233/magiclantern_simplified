@@ -53,4 +53,15 @@ int lossless_decompress_raw(
 void lossless_diag_note_backlog(int pending_jobs);
 void lossless_diag_dump(void);
 
+/* --- ML600D-CR203-FIX01: observable diagnostic export ---
+ * lossless_diag_export() runs the dump and reports its outcome
+ * (-1 not armed / 0 FIO failed / 1 written). lossless_diag_note_stop() is the
+ * cheap counter the compress_task stop branch keeps (no printf/FIO in that
+ * 4 KB task). Accessors feed on-screen confirmations. */
+int  lossless_diag_armed(void);
+int  lossless_diag_export(void);
+void lossless_diag_note_stop(void);
+uint32_t lossless_diag_attempts(void);
+uint32_t lossless_diag_stop_msgs(void);
+
 #endif

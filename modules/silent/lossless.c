@@ -297,6 +297,9 @@ static void cr203_dump_body(FILE *fp)
              "d_* deltas: first-RD1/EOI/last-WR1prog/first-stalltick -> id-4 or TTL_Stop; "
              "wr1prog/eoi resolution 500us stall tick\n");
     cr203_emit_line(fp, line);
+    cr203_emit_line(fp, "[CR203] native01: genuine id-4 is the primary completion; stall detector is "
+                         "a recovery fallback (kicks only >40000us without native completion); "
+                         "softkicks>0 means the fallback was used\n");
     /* ML600D-CR203-FIX03: DryOS vsnprintf (core stub 0xFF1F94BC, the target of
      * every module/core printf+snprintf) does not implement %u - it emits the
      * literal 'u'. Proven by the 2026-12-24 FIX02 physical dump (all counters
@@ -517,6 +520,14 @@ void lossless_diag_note_backlog(int pending)
 
 #define TTL_D4_TICK_US      500     /* how often the completion detector looks */
 #define TTL_D4_EOI_QUIET_US 500     /* unmoved this long with EOI = finished */
+/* ML600D-NATIVE01 (CR202 M8 demotion): genuine native id-4 completion is the
+ * primary mechanism - FIX03/FIX04 physical evidence: 205/205 frames completed
+ * on genuine id-4, zero software kicks, zero timeouts, encode p99 < 16 ms.
+ * The stall detector is retained ONLY as a recovery fallback: it may kick a
+ * software completion only after this many us without native completion
+ * (2.5x the observed worst-case encode). The 100 ms semaphore bound remains
+ * the ultimate hang limit. */
+#define TTL_D4_STALL_FALLBACK_US 40000
 #define TTL_D4_EOI_WINDOW   64
 
 /* DIGIC 4 PACK16/SNDPAS geometry. Measured on 600D LiveView Mem1->JPCORE:
@@ -613,6 +624,7 @@ static int TTL_wr1_pos(void)
 static int TTL_stall_gen = 0;
 static int TTL_stall_pos = 0;
 static uint32_t TTL_stall_time = 0;
+static uint32_t TTL_stall_t0 = 0;   /* ML600D-NATIVE01: transaction arm time (fallback threshold) */
 static const unsigned char * TTL_stall_out = 0;
 
 static void TTL_stall_cbr(int last_expiry, void * priv)
@@ -636,10 +648,13 @@ static void TTL_stall_cbr(int last_expiry, void * priv)
         if (cr203_enabled)
             cr203_t_wr1_last_prog = now;
     }
-    else if (pos && now - TTL_stall_time >= TTL_D4_EOI_QUIET_US
+    else if (pos && now - TTL_stall_t0 >= TTL_D4_STALL_FALLBACK_US
+             && now - TTL_stall_time >= TTL_D4_EOI_QUIET_US
              && d4_lj92_eoi_end(TTL_stall_out, pos, TTL_D4_EOI_WINDOW))
     {
         /* ML600D-CR203: software-triggered completion through the native chain.
+         * ML600D-NATIVE01: demoted to recovery fallback - only reachable when
+         * native id-4 completion has been absent for > TTL_D4_STALL_FALLBACK_US.
          * Flag BEFORE the call: the chain synchronously reaches LosslessCompleteCBR
          * (id-4), which attributes via cr203_soft. */
         if (cr203_enabled && !cr203_t_eoi_first)
@@ -1021,6 +1036,62 @@ static void TTL_d4_restore_prepare_list(void)
     }
 }
 
+/* ML600D-NATIVE01 (CR202 step B, item i): clone Canon's pre_jpcore engio list
+ * (0xFF600188 on 600D 1.0.2: PACK16 enable, RABBIT enable, RABBIT clear) and
+ * FOLD the M3 writes into it - slice geometry 0xC0F12010 and RABBIT total
+ * 0xC0F13068. The native engio interpreter executes this list inside
+ * TTL_StartJpCore before the encoder/RD1 start (CR202 F1.4/F5-M3), which is
+ * exactly the required point: after the block enables Canon already placed in
+ * the list, before the encoder consumes the geometry. Removes two direct
+ * EngDrvOut calls from the D4 path; the manual writes remain as a fallback if
+ * the clone cannot be built. */
+#define TTL_D4_PRE_JPCORE_MAX_WORDS  32
+static uint32_t TTL_d4_pre_jpcore_clone[TTL_D4_PRE_JPCORE_MAX_WORDS];
+static uint32_t * TTL_d4_pre_jpcore_orig;
+
+static int TTL_d4_patch_pre_jpcore_list(const struct d4_geometry * geo)
+{
+    uint32_t * src = TTL_Args.engio_cmd_pre_jpcore;
+    int i = 0;
+
+    if (!src || TTL_d4_pre_jpcore_orig)
+        return 0;
+
+    while (i < TTL_D4_PRE_JPCORE_MAX_WORDS - 4 && src[i] != 0xFFFFFFFFu)
+    {
+        /* pre_jpcore touches the PACK16/RABBIT blocks (0xC0F12xxx/0xC0F13xxx) */
+        uint32_t blk = src[i] & 0xFFF00000;
+        if (blk != 0xC0F00000 && blk != 0xC0F10000)
+            return 0;
+
+        TTL_d4_pre_jpcore_clone[i] = src[i];
+        TTL_d4_pre_jpcore_clone[i + 1] = src[i + 1];
+        i += 2;
+    }
+
+    if (i >= TTL_D4_PRE_JPCORE_MAX_WORDS - 3)
+        return 0;
+
+    TTL_d4_pre_jpcore_clone[i++] = 0xC0F12010;
+    TTL_d4_pre_jpcore_clone[i++] = PACK32(geo->width - 1, geo->height / 3 - 1);
+    TTL_d4_pre_jpcore_clone[i++] = 0xC0F13068;
+    TTL_d4_pre_jpcore_clone[i++] = PACK32(geo->width - 1, geo->height - 1);
+    TTL_d4_pre_jpcore_clone[i] = 0xFFFFFFFFu;
+
+    TTL_d4_pre_jpcore_orig = src;
+    TTL_Args.engio_cmd_pre_jpcore = TTL_d4_pre_jpcore_clone;
+    return 1;
+}
+
+static void TTL_d4_restore_pre_jpcore_list(void)
+{
+    if (TTL_d4_pre_jpcore_orig)
+    {
+        TTL_Args.engio_cmd_pre_jpcore = TTL_d4_pre_jpcore_orig;
+        TTL_d4_pre_jpcore_orig = 0;
+    }
+}
+
 static void TTL_d4_apply_geometry(const struct d4_geometry * geo)
 {
     EngDrvOut(0xC0F0858C, (unsigned int) geo->width);
@@ -1178,9 +1249,15 @@ static int lossless_compress_raw_rectangle_once(
     }
 
     /* Patch Canon's prepare list before Start latches companions that post-Start
-     * EngDrvOut cannot move. Reinforced after Start by TTL_d4_apply_geometry. */
+     * EngDrvOut cannot move. Reinforced after Start by TTL_d4_apply_geometry.
+     * ML600D-NATIVE01: also clone+patch the pre_jpcore list (M3 fold). */
+    int m3_folded = 0;
+
     if (TTL_IS_DIGIC4)
+    {
         TTL_d4_patch_prepare_list(&geo);
+        m3_folded = TTL_d4_patch_pre_jpcore_list(&geo);
+    }
 
     int prepared = TTL_Prepare(lock, &TTL_Args);
 
@@ -1190,6 +1267,7 @@ static int lossless_compress_raw_rectangle_once(
     if (TTL_IS_DIGIC4 && (prepared & 1))
     {
         TTL_d4_restore_prepare_list();
+        TTL_d4_restore_pre_jpcore_list();
         return -5;
     }
 
@@ -1232,10 +1310,11 @@ static int lossless_compress_raw_rectangle_once(
     else if (TTL_IS_DIGIC4)
     {
         /* no 0xC0F375B4 on this generation; the slice geometry lives in 0xC0F120xx.
-         * Canon's RAW list (0xFF5FFE78 on the 600D) writes 3 slices of 1728x3456 for the
-         * 5184x3456 sensor frame; transpose that the way the DIGIC 5 branch does and leave
-         * the slice count alone. */
-        EngDrvOut(0xC0F12010, PACK32(width - 1,  height/3  - 1));
+         * ML600D-NATIVE01: normally folded into the cloned pre_jpcore engio list
+         * (native interpreter, inside TTL_StartJpCore); manual write only as a
+         * fallback when the clone could not be built. */
+        if (!m3_folded)
+            EngDrvOut(0xC0F12010, PACK32(width - 1,  height/3  - 1));
     }
     else if (is_camera("DIGIC", "5"))
     {
@@ -1247,11 +1326,12 @@ static int lossless_compress_raw_rectangle_once(
         EngDrvOut(0xC0F375B4, PACK32(width    - 1,  height/2  - 1));  /* 0xF6D0B8F on 5D3 */
     }
 
-    if (is_camera("DIGIC", "5") || TTL_IS_DIGIC4)
+    if (is_camera("DIGIC", "5") || (TTL_IS_DIGIC4 && !m3_folded))
     {
         /* required for full-res silent pictures? */
         /* this one doesn't seem to refer to slice size, but to total image size */
         /* sht_mirror shows 0xC0F13000 - 0xC0F13064 as RABBIT */
+        /* ML600D-NATIVE01: D4 path folds this into the pre_jpcore clone */
         EngDrvOut(0xC0F13068, PACK32(width    - 1,  height    - 1));  /* 0xF6D171F on 5D3 */
     }
 
@@ -1315,6 +1395,7 @@ static int lossless_compress_raw_rectangle_once(
          * output that has not started moving for one that has stopped. */
         TTL_stall_pos = 0;
         TTL_stall_time = start_time;
+        TTL_stall_t0 = start_time; /* ML600D-NATIVE01: fallback threshold base */
         TTL_stall_out = (const unsigned char *) WR1_Address;
         SetHPTimerAfterNow(TTL_D4_TICK_US, TTL_stall_cbr, TTL_stall_cbr,
                            (void *)(intptr_t) ++TTL_stall_gen);
@@ -1334,8 +1415,13 @@ static int lossless_compress_raw_rectangle_once(
         cr203_t_eoi_first = 0;
     }
 
-    /* this starts the EDmac channels; on DIGIC 4 the configuring half already ran */
+    /* this starts the EDmac channels; on DIGIC 4 the configuring half already ran.
+     * ML600D-NATIVE01: TTL_StartJpCore also executes the cloned pre_jpcore list
+     * (M3 fold) - restore the pointer as soon as the native call returns. */
     (TTL_IS_DIGIC4 ? TTL_StartJpCore : TTL_Start)(&TTL_Args);
+
+    if (TTL_IS_DIGIC4)
+        TTL_d4_restore_pre_jpcore_list();
 
     /* wait until finished. DIGIC 4 encodes in ~15 ms and the caller runs once
      * per LiveView frame even when idle, so a stuck encode must not cost a second. */

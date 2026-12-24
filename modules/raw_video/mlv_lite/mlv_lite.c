@@ -4095,10 +4095,10 @@ abort_and_check_early_stop:
     {
         int cr203_st = lossless_diag_export();
         if (cr203_st == 1)
-            NotifyBox(3000, "CR203 dump written: A:/ML/CR203-DUMP.TXT (attempts %u, stop_msgs %u)",
-                      lossless_diag_attempts(), lossless_diag_stop_msgs());
+            NotifyBox(3000, "CR203 dump written [%s] (attempts %u, stop_msgs %u)",
+                      lossless_diag_route_desc(), lossless_diag_attempts(), lossless_diag_stop_msgs());
         else if (cr203_st == 0)
-            NotifyBox(6000, "CR203 dump FAILED: cannot open A:/ML/CR203-DUMP.TXT");
+            NotifyBox(8000, "CR203 dump FAILED: all FIO routes refused (ML/ + DCIM/)");
     }
 
     set_recording_custom(CUSTOM_RECORDING_NOT_RECORDING);
@@ -4322,10 +4322,10 @@ static MENU_SELECT_FUNC(cr203_export_menu)
      * Runs in menu (main-task) context: printf/FIO/NotifyBox all proven here. */
     int st = lossless_diag_export();
     if (st == 1)
-        NotifyBox(4000, "CR203 dump written: A:/ML/CR203-DUMP.TXT (attempts %u, stop_msgs %u)",
-                  lossless_diag_attempts(), lossless_diag_stop_msgs());
+        NotifyBox(4000, "CR203 dump written [%s] (attempts %u, stop_msgs %u)",
+                  lossless_diag_route_desc(), lossless_diag_attempts(), lossless_diag_stop_msgs());
     else if (st == 0)
-        NotifyBox(6000, "CR203 dump FAILED: cannot open A:/ML/CR203-DUMP.TXT");
+        NotifyBox(8000, "CR203 dump FAILED: all FIO routes refused (ML/ + DCIM/)");
     else
         NotifyBox(4000, "CR203 diagnostics not armed on this camera");
 }
@@ -4495,11 +4495,12 @@ static struct menu_entry raw_video_menu[] =
                 .name = "CR203 diagnostics",
                 .select = cr203_export_menu,
                 .icon_type = IT_ACTION,
-                .help = "ML600D-CR203: write the compression diagnostic counters to A:/ML/CR203-DUMP.TXT now.",
-                .help2 = "Manual export, independent of recording. The dump shows attempts,"
-                         " stop-message count and lifecycle histograms.\n"
+                .help = "ML600D-CR203: write the compression diagnostic counters to ML/CR203-DUMP.TXT now.",
+                .help2 = "Manual export, independent of recording. Tries proven FIO routes (ML/ first,"
+                         " DCIM/ as evidence fallback) and reports the route used.\n"
+                         "The dump shows attempts, stop-message count and lifecycle histograms.\n"
                          "On 600D 1.0.2 the boot shows 'CR203 diagnostics ARMED' and every"
-                         " clean record stop reports written/failed on screen.",
+                         " clean record stop reports the export outcome on screen.",
             },
             {
                 .name = "Playback",

@@ -395,6 +395,60 @@ void lossless_diag_dump(void)
  * record-stop task) and reports its own outcome. Semantics unchanged: append
  * mode, A:/ML/CR203-DUMP.TXT, console-only degradation on FIO failure. */
 
+/* ---- ML600D-CR203-FIX02: multi-route dump open ----
+ * Physical test 2026-12-24 (FIX01): ARMED box PASS, manual export FAILED - the
+ * single FIO_CreateFileOrAppend("A:/ML/...") route was refused by DryOS FIO
+ * from menu context although DCIM writes (MLV chunks) are proven on this
+ * camera and no ML/-directory write is proven anywhere in this build family
+ * (console.log is compiled out). FIX02 tries four proven upstream ML
+ * mechanisms in order and reports which one worked:
+ *  R1 FIO_CreateFileOrAppend("ML/CR203-DUMP.TXT")    - console.c relative
+ *     pattern (fixup_filename prepends the runtime ML_CARD drive letter)
+ *  R2 FIO_OpenFile(RW|SYNC)+seek-end, else FIO_CreateFile, relative path
+ *     - shoot.c / file_man open pattern
+ *  R3 FIO_CreateFile("A:/ML/CR203-DUMP.TXT")         - screenshot/MLV
+ *     absolute-path pattern (FIX01 route, kept as fallback)
+ *  R4 FIO_CreateFileOrAppend("DCIM/CR203-DUMP.TXT")  - last-resort evidence
+ *     route into the only directory proven writable on this camera; a file
+ *     landing here while R1-R3 fail isolates the ML/ directory as the culprit
+ * Returns 0 when all routes failed. */
+static int cr203_dump_route;
+
+static const char * const cr203_route_desc[5] = {
+    "none", "R1 rel-createappend", "R2 rel-open/create", "R3 abs-create", "R4 DCIM-fallback" };
+
+static FILE* cr203_open_dump(void)
+{
+    FILE* f;
+    cr203_dump_route = 0;
+    f = FIO_CreateFileOrAppend("ML/CR203-DUMP.TXT");
+    if (f) { cr203_dump_route = 1; return f; }
+    f = FIO_OpenFile("ML/CR203-DUMP.TXT", O_RDWR | O_SYNC);
+    if (f)
+    {
+        FIO_SeekSkipFile(f, 0, SEEK_END);
+        cr203_dump_route = 2;
+        return f;
+    }
+    f = FIO_CreateFile("ML/CR203-DUMP.TXT");
+    if (f) { cr203_dump_route = 2; return f; }
+    f = FIO_CreateFile("A:/ML/CR203-DUMP.TXT");
+    if (f) { cr203_dump_route = 3; return f; }
+    f = FIO_CreateFileOrAppend("DCIM/CR203-DUMP.TXT");
+    if (f) { cr203_dump_route = 4; return f; }
+    return 0;
+}
+
+int lossless_diag_route(void)
+{
+    return cr203_dump_route;
+}
+
+const char* lossless_diag_route_desc(void)
+{
+    return cr203_route_desc[cr203_dump_route];
+}
+
 int lossless_diag_armed(void)
 {
     return cr203_enabled;
@@ -423,9 +477,9 @@ int lossless_diag_export(void)
 {
     if (!cr203_enabled)
         return -1;
-    /* append mode keeps every dump across reboots; NULL on failure ->
-     * console-only degradation */
-    FILE *fp = FIO_CreateFileOrAppend("A:/ML/CR203-DUMP.TXT");
+    /* append mode keeps every dump across reboots; route table above;
+     * NULL on all-route failure -> console-only degradation */
+    FILE *fp = cr203_open_dump();
     cr203_dump_body(fp);
     if (!fp)
         return 0;

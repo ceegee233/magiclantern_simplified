@@ -63,5 +63,7 @@ int  lossless_diag_export(void);
 void lossless_diag_note_stop(void);
 uint32_t lossless_diag_attempts(void);
 uint32_t lossless_diag_stop_msgs(void);
+int  lossless_diag_route(void);          /* FIX02: 1-4 route used, 0 = all failed */
+const char* lossless_diag_route_desc(void);
 
 #endif

@@ -65,5 +65,7 @@ uint32_t lossless_diag_attempts(void);
 uint32_t lossless_diag_stop_msgs(void);
 int  lossless_diag_route(void);          /* FIX02: 1-4 route used, 0 = all failed */
 const char* lossless_diag_route_desc(void);
+FILE* lossless_diag_open_append(void);   /* FIX04: proven-route append handle for extra blocks */
+void  lossless_diag_close_append(FILE*);
 
 #endif

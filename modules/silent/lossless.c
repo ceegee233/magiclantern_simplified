@@ -448,6 +448,20 @@ int lossless_diag_route(void)
     return cr203_dump_route;
 }
 
+/* ML600D-CR203-FIX04: expose the proven multi-route open so mlv_lite can append
+ * its recording stop-cause block to the same dump file through the same route
+ * table. Appender owns close via lossless_diag_close_append. */
+FILE* lossless_diag_open_append(void)
+{
+    return cr203_open_dump();
+}
+
+void lossless_diag_close_append(FILE* f)
+{
+    if (f)
+        FIO_CloseFile(f);
+}
+
 const char* lossless_diag_route_desc(void)
 {
     return cr203_route_desc[cr203_dump_route];

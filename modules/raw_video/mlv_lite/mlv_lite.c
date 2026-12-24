@@ -370,6 +370,66 @@ static GUARDED_BY(RawRecTask)   int idle_time[CARD_COUNT] = {0};                
 static volatile                 uint32_t edmac_active = 0;
 static volatile                 uint32_t skip_frames = 0;
 
+/* ML600D-CR203-FIX04: recording stop-cause diagnostics (observation only).
+ * Captured at the existing decision points of raw_video_rec_task/write_frames;
+ * no stop condition, buffer allocation, compression, SD clock or LiveView
+ * behaviour is altered. Emitted as a [CR203-STOP] block appended to the proven
+ * CR203 dump (lossless_diag_open_append) at record-stop and on manual export.
+ * All fields int: DryOS vsnprintf supports %d but not %u. */
+enum
+{
+    CR204_NONE = 0,
+    CR204_NORMAL_STOP,        /* loop condition ended while LiveView active (stop requested) */
+    CR204_BUFFER_FULL,        /* buffer_full seen at loop top (producer stall) */
+    CR204_WRITE_FAIL,         /* write_frames() returned 0 */
+    CR204_EMERGENCY,          /* ErrCardForLVApp emergency stop */
+    CR204_FILE_CREATE_FAIL,   /* chunk file create failed at task start */
+    CR204_FPS_ZERO,           /* fps died before recording */
+    CR204_LV_LOST,            /* loop ended because LiveView went away */
+};
+/* buffer_full setter provenance */
+enum { CR204_BF_NONE = 0, CR204_BF_FAULT = 1, CR204_BF_EDMAC = 2, CR204_BF_NOSLOT = 3 };
+/* write_frames failure provenance */
+enum
+{
+    CR204_WF_NONE = 0,
+    CR204_WF_NEWCHUNK_CREATE = 1,   /* 4GB rollover: new chunk file create failed */
+    CR204_WF_CHUNK_HDR = 2,         /* 4GB rollover: new chunk headers not written */
+    CR204_WF_CARD_FULL = 3,         /* FIO_WriteFile short write before 4GB limit */
+    CR204_WF_NEWCHUNK_4G_CREATE = 4,/* after NULL-cover: new chunk create failed */
+    CR204_WF_NEWCHUNK_4G_WRITE = 5, /* after NULL-cover: new chunk write failed */
+};
+static struct
+{
+    int reason;            /* CR204_* */
+    int bf_src;            /* CR204_BF_* - which site set buffer_full */
+    int w_fail;            /* CR204_WF_* - write_frames failure provenance */
+    int w_req, w_ret;      /* last FIO_WriteFile in write_frames: requested / returned */
+    int writes_ok, writes_fail;
+    int abort_block;       /* last_block_size at the early-stop check */
+    int queue_occ;         /* unwritten frames at loop exit */
+    int queue_after;       /* unwritten frames after the flush loop */
+    int free_slots;        /* count_free_slots() at loop exit */
+    int buffer_full;
+    int pending;           /* compression_pending_jobs at loop exit */
+    int edmac_active;
+    int frames_acq;        /* vsync frame_count */
+    int frames_skip;       /* skipped_frames */
+    int frames_committed;  /* last_processed_frame + 1 */
+    int state;             /* raw_recording_state at loop exit */
+    int lv;                /* LiveView active at loop exit */
+    int dialog_err;        /* ErrCardForLVApp dialog handler installed */
+    int flush_fail;        /* flush-loop write failed (Card Full box) */
+    int size_limit;        /* file_size_limit (4GB reached) */
+    int spanning;          /* card_spanning */
+    int chunk;             /* mlv_chunk */
+    int bytes_total;       /* written_total[card] (int-cast; >2GB wraps) */
+    int bytes_chunk;       /* written_chunk[card] */
+    int speed;             /* measured_write_speeds[card], 0.01 MB/s */
+    int wr_ms;             /* writing_time[card] */
+    int idle_ms;           /* idle_time[card] */
+} cr204;
+
 /* for compress_task */
 static struct msg_queue * compress_mq = 0;
 
@@ -419,6 +479,7 @@ static void compression_record_fault(int frame_number, int code)
     if (compression_first_failed_frame == INT_MAX)
         compression_first_failed_frame = frame_number;
     buffer_full = 1;
+    cr204.bf_src = CR204_BF_FAULT; /* FIX04: observation only */
     sei(old_int);
     (void) code;
 }
@@ -3094,6 +3155,7 @@ void process_frame(int next_fullsize_buffer_pos)
         /* EDMAC too slow */
         NotifyBox(2000, "EDMAC timeout.");
         buffer_full = 1;
+        cr204.bf_src = CR204_BF_EDMAC; /* FIX04: observation only */
         return;
     }
     
@@ -3139,6 +3201,7 @@ void process_frame(int next_fullsize_buffer_pos)
     {
         /* card too slow / no free slots */
         buffer_full = 1;
+        cr204.bf_src = CR204_BF_NOSLOT; /* FIX04: observation only */
         return;
     }
 
@@ -3502,7 +3565,11 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         FILE* g = FIO_CreateFile(chunk_filename[card_index]);
 
         if (!g)
+        {
+            cr204.w_fail = CR204_WF_NEWCHUNK_CREATE; /* FIX04 */
+            cr204.writes_fail++;
             return 0;
+        }
 
         file_hdr[card_index].fileNum = mlv_chunk;
         written_chunk[card_index] = write_mlv_chunk_headers(g, mlv_chunk, card_index);
@@ -3516,6 +3583,8 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         else
         {
             printf("New chunk didn't work. Card full?\n");
+            cr204.w_fail = CR204_WF_CHUNK_HDR; /* FIX04 */
+            cr204.writes_fail++;
             FIO_CloseFile(g);
             FIO_RemoveFile(chunk_filename[card_index]);
             mlv_chunk--;
@@ -3523,7 +3592,10 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         }
     }
     
+    /* FIX04: capture the last FIO_WriteFile outcome (requested vs returned) */
+    cr204.w_req = group_size;
     int r = FIO_WriteFile(f, ptr, group_size);
+    cr204.w_ret = r;
 
     if (r != group_size) /* 4GB limit or card full? */
     {
@@ -3533,6 +3605,8 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         if (written_chunk[card_index] + group_size < 0xFFFFFFFF)
         {
             printf("Failed before 4GB limit. Card full?\n");
+            cr204.w_fail = CR204_WF_CARD_FULL; /* FIX04 */
+            cr204.writes_fail++;
             /* don't try and write the remaining frames, the card is full */
             if (card_spanning)
                 take_semaphore(write_queue_sem, 0);
@@ -3565,7 +3639,12 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         get_next_chunk_file_name(raw_movie_filename, ++mlv_chunk, chunk_filename[card_index], card_index);
         printf("Creating new chunk: %s\n", chunk_filename[card_index]);
         FILE *g = FIO_CreateFile(chunk_filename[card_index]);
-        if (!g) return 0;
+        if (!g)
+        {
+            cr204.w_fail = CR204_WF_NEWCHUNK_4G_CREATE; /* FIX04 */
+            cr204.writes_fail++;
+            return 0;
+        }
         
         file_hdr[card_index].fileNum = mlv_chunk;
         written_chunk[card_index] = write_mlv_chunk_headers(g, mlv_chunk, card_index);
@@ -3576,6 +3655,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         {
             printf("Success!\n");
             *pf = f = g;
+            cr204.writes_ok++; /* FIX04 */
             written_total[card_index] += group_size;
             written_chunk[card_index] += group_size;
             chunk_frame_count[card_index] += num_frames;
@@ -3583,6 +3663,8 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         else /* new chunk didn't work, card full */
         {
             printf("New chunk didn't work. Card full?\n");
+            cr204.w_fail = CR204_WF_NEWCHUNK_4G_WRITE; /* FIX04 */
+            cr204.writes_fail++;
             FIO_CloseFile(g);
             FIO_RemoveFile(chunk_filename[card_index]);
             mlv_chunk--;
@@ -3592,6 +3674,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
     else
     {
         /* all fine */
+        cr204.writes_ok++; /* FIX04 */
         written_total[card_index] += group_size;
         written_chunk[card_index] += group_size;
         chunk_frame_count[card_index] += num_frames;
@@ -3601,6 +3684,41 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
 }
 
 extern thunk ErrCardForLVApp_handler;
+
+/* ML600D-CR203-FIX04: append the stop-cause block to the proven CR203 dump
+ * file. Called at record-stop (after the flush loop) and from the manual
+ * export menu entry. DryOS-safe formats only (%d). */
+static void cr204_emit_stop_block(void)
+{
+    if (!lossless_diag_armed())
+        return;
+    FILE* xf = lossless_diag_open_append();
+    if (!xf)
+        return;
+    char line[192];
+    int l;
+    #define CR204_EMIT(fmt, ...) do { \
+        l = snprintf(line, sizeof(line), fmt "\n", ## __VA_ARGS__); \
+        if (l > 0) FIO_WriteFile(xf, line, l); \
+    } while (0)
+    cr204.queue_after = MOD(writing_queue_tail - writing_queue_head, COUNT(writing_queue));
+    CR204_EMIT("[CR203-STOP] reason=%d bf_src=%d w_fail=%d w_req=%d w_ret=%d writes_ok=%d writes_fail=%d",
+               cr204.reason, cr204.bf_src, cr204.w_fail, cr204.w_req, cr204.w_ret,
+               cr204.writes_ok, cr204.writes_fail);
+    CR204_EMIT("[CR203-STOP] abort_block=%d queue_occ=%d queue_after=%d free_slots=%d buffer_full=%d pending=%d edmac=%d",
+               cr204.abort_block, cr204.queue_occ, cr204.queue_after, cr204.free_slots,
+               cr204.buffer_full, cr204.pending, (int)cr204.edmac_active);
+    CR204_EMIT("[CR203-STOP] frames_acq=%d frames_skip=%d frames_committed=%d (compression attempts/ok: stats block above)",
+               cr204.frames_acq, cr204.frames_skip, cr204.frames_committed);
+    CR204_EMIT("[CR203-STOP] state=%d lv=%d dialog_err=%d flush_fail=%d size_limit=%d spanning=%d chunk=%d",
+               cr204.state, cr204.lv, cr204.dialog_err, cr204.flush_fail,
+               cr204.size_limit, cr204.spanning, cr204.chunk);
+    CR204_EMIT("[CR203-STOP] bytes_total=%d bytes_chunk=%d speed=%d wr_ms=%d idle_ms=%d",
+               cr204.bytes_total, cr204.bytes_chunk, cr204.speed, cr204.wr_ms, cr204.idle_ms);
+    CR204_EMIT("[CR203-STOP] legend reason: 1=normal-stop 2=buffer-full 3=write-fail 4=emergency 5=file-create-fail 6=fps-zero 7=lv-lost; bf_src: 1=compression-fault 2=edmac-timeout 3=no-free-slot; w_fail: 1/2/4/5=chunk-create/hdr paths 3=card-full-short-write");
+    #undef CR204_EMIT
+    lossless_diag_close_append(xf);
+}
 
 /* note: called from raw_video_rec_task */
 /* vsync does not run at this time, so we can take its role momentarily */
@@ -3738,7 +3856,10 @@ void raw_video_rec_task(uint32_t card_index)
 
         fps = fps_get_current_x1000();
         if (fps == 0)
+        {
+            cr204.reason = CR204_FPS_ZERO; /* FIX04: observation only */
             goto cleanup;
+        }
 
         /* signal start of recording to the compression task */
         // FIXME SJE let's not use INT_MAX as a signal with meaning,
@@ -3763,6 +3884,7 @@ void raw_video_rec_task(uint32_t card_index)
         if (!f)
         {
             NotifyBox(5000, "File create error");
+            cr204.reason = CR204_FILE_CREATE_FAIL; /* FIX04: observation only */
             goto cleanup;
         }
         written_total[card_index] = written_chunk[card_index] = write_mlv_chunk_headers(f, mlv_chunk, card_index);
@@ -3774,6 +3896,7 @@ void raw_video_rec_task(uint32_t card_index)
     {
         if (buffer_full)
         {
+            cr204.reason = CR204_BUFFER_FULL; /* FIX04: observation only */
             goto abort_and_check_early_stop;
         }
         
@@ -3804,6 +3927,7 @@ void raw_video_rec_task(uint32_t card_index)
 
                 if (card_spanning)
                     give_semaphore(write_queue_sem);
+                cr204.reason = CR204_EMERGENCY; /* FIX04: observation only */
                 break;
             }
         }
@@ -3962,6 +4086,7 @@ void raw_video_rec_task(uint32_t card_index)
         /* save a group of frames and measure execution time */
         if (!write_frames(&f, ptr, group_size, num_frames - meta_slots, card_index))
         {
+            cr204.reason = CR204_WRITE_FAIL; /* FIX04: provenance set inside write_frames */
             goto abort;
         }
         
@@ -4037,6 +4162,7 @@ abort:
             last_block_size = 0; /* ignore early stop check */
 
 abort_and_check_early_stop:
+            cr204.abort_block = last_block_size; /* FIX04: observation only */
 
             if (!RECORDING_H264 && card_index == 0)
             {
@@ -4062,6 +4188,29 @@ abort_and_check_early_stop:
             break;
         }
     }
+
+    /* ML600D-CR203-FIX04: loop-exit snapshot (observation only; no behaviour change) */
+    if (!cr204.reason)
+        cr204.reason = lv ? CR204_NORMAL_STOP : CR204_LV_LOST;
+    cr204.state = raw_recording_state;
+    cr204.lv = lv ? 1 : 0;
+    cr204.queue_occ = MOD(writing_queue_tail - writing_queue_head, COUNT(writing_queue));
+    cr204.free_slots = count_free_slots();
+    cr204.buffer_full = buffer_full;
+    cr204.pending = compression_pending_jobs;
+    cr204.edmac_active = edmac_active;
+    cr204.frames_acq = frame_count;
+    cr204.frames_skip = skipped_frames;
+    cr204.frames_committed = last_processed_frame + 1;
+    cr204.bytes_total = (int)written_total[card_index];
+    cr204.bytes_chunk = (int)written_chunk[card_index];
+    cr204.speed = measured_write_speeds[card_index];
+    cr204.wr_ms = writing_time[card_index];
+    cr204.idle_ms = idle_time[card_index];
+    cr204.size_limit = file_size_limit;
+    cr204.spanning = card_spanning;
+    cr204.chunk = mlv_chunk;
+    cr204.dialog_err = (get_current_dialog_handler() == &ErrCardForLVApp_handler);
 
     /* make sure the user doesn't rush to turn off the camera or something */
     gui_uilock(UILOCK_EVERYTHING);
@@ -4206,12 +4355,17 @@ abort_and_check_early_stop:
                               slots[slot_index].is_meta ? 0 : 1, card_index))
             {
                 NotifyBox(5000, (card_index == 0) ? "Card Full" : "SD Card Full");
+                cr204.flush_fail = 1; /* FIX04: observation only */
                 beep();
                 break;
             }
             free_slot(slot_index);
         }
     }
+
+    /* ML600D-CR203-FIX04: append the stop-cause block after the stats block
+     * (post-flush state is the final one). Proven export mechanism. */
+    cr204_emit_stop_block();
 
     if (!written_total[card_index] || !f)
     {
@@ -4328,6 +4482,7 @@ static MENU_SELECT_FUNC(cr203_export_menu)
         NotifyBox(8000, "CR203 dump FAILED: all FIO routes refused (ML/ + DCIM/)");
     else
         NotifyBox(4000, "CR203 diagnostics not armed on this camera");
+    cr204_emit_stop_block(); /* FIX04: manual export also appends the stop-cause block */
 }
 
 static struct menu_entry raw_video_menu[] =

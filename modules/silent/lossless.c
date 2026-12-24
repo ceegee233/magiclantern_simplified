@@ -297,31 +297,35 @@ static void cr203_dump_body(FILE *fp)
              "d_* deltas: first-RD1/EOI/last-WR1prog/first-stalltick -> id-4 or TTL_Stop; "
              "wr1prog/eoi resolution 500us stall tick\n");
     cr203_emit_line(fp, line);
+    /* ML600D-CR203-FIX03: DryOS vsnprintf (core stub 0xFF1F94BC, the target of
+     * every module/core printf+snprintf) does not implement %u - it emits the
+     * literal 'u'. Proven by the 2026-12-24 FIX02 physical dump (all counters
+     * printed 'attempts=u ...'). ML convention: %d with explicit casts. */
     snprintf(line, sizeof(line),
-             "[CR203] attempts=%u frames_ok=%u rd1_hw=%u id4=%u genuine=%u soft=%u "
-             "softkicks=%u timeouts=%u dup_late=%u size_mm=%u no_rd1=%u rd1_late=%u "
-             "eoi=%u stall_tx=%u stop_msgs=%u since_dump=%u\n",
-             cr203.attempts, cr203.frames_ok, ml_cr203_shared[0],
-             cr203.id4_calls, cr203.id4_genuine, cr203.id4_soft,
-             cr203.soft_kicks, cr203.timeouts, cr203.id4_dup_late, cr203.size_mismatch,
-             cr203.id4_no_rd1, cr203.rd1_after_id4, cr203.eoi_seen, cr203.stall_txns,
-             cr203_stop_msgs, cr203.since_dump);
+             "[CR203] attempts=%d frames_ok=%d rd1_hw=%d id4=%d genuine=%d soft=%d "
+             "softkicks=%d timeouts=%d dup_late=%d size_mm=%d no_rd1=%d rd1_late=%d "
+             "eoi=%d stall_tx=%d stop_msgs=%d since_dump=%d\n",
+             (int)cr203.attempts, (int)cr203.frames_ok, (int)ml_cr203_shared[0],
+             (int)cr203.id4_calls, (int)cr203.id4_genuine, (int)cr203.id4_soft,
+             (int)cr203.soft_kicks, (int)cr203.timeouts, (int)cr203.id4_dup_late, (int)cr203.size_mismatch,
+             (int)cr203.id4_no_rd1, (int)cr203.rd1_after_id4, (int)cr203.eoi_seen, (int)cr203.stall_txns,
+             (int)cr203_stop_msgs, (int)cr203.since_dump);
     cr203_emit_line(fp, line);
 
     for (int i = 1; i <= 8; i++)
         if (cr203.err_counts[i])
         {
-            snprintf(line, sizeof(line), "[CR203]   err(-%d)=%u\n", i, cr203.err_counts[i]);
+            snprintf(line, sizeof(line), "[CR203]   err(-%d)=%d\n", i, (int)cr203.err_counts[i]);
             cr203_emit_line(fp, line);
         }
 
     if (cr203.backlog_n)
     {
-        snprintf(line, sizeof(line), "[CR203] backlog: max=%u avg=%u.%02u (n=%u)\n",
-                 cr203.backlog_max,
-                 cr203.backlog_sum / cr203.backlog_n,
-                 (cr203.backlog_sum * 100 / cr203.backlog_n) % 100,
-                 cr203.backlog_n);
+        snprintf(line, sizeof(line), "[CR203] backlog: max=%d avg=%d.%02d (n=%d)\n",
+                 (int)cr203.backlog_max,
+                 (int)(cr203.backlog_sum / cr203.backlog_n),
+                 (int)((cr203.backlog_sum * 100 / cr203.backlog_n) % 100),
+                 (int)cr203.backlog_n);
         cr203_emit_line(fp, line);
     }
 
@@ -337,15 +341,15 @@ static void cr203_dump_body(FILE *fp)
             cr203_emit_line(fp, line);
             continue;
         }
-        snprintf(line, sizeof(line), "[CR203] %s: n=%u p50<%uus p99<%uus\n", names[h], total,
-                 (unsigned) cr203_pctl(hist, total, 50),
-                 (unsigned) cr203_pctl(hist, total, 99));
+        snprintf(line, sizeof(line), "[CR203] %s: n=%d p50<%d us p99<%d us\n", names[h], (int)total,
+                 (int) cr203_pctl(hist, total, 50),
+                 (int) cr203_pctl(hist, total, 99));
         cr203_emit_line(fp, line);
         for (int b = 0; b < 24; b++)
             if (hist[b])
             {
-                snprintf(line, sizeof(line), "[CR203]   %s[%02d] %8u  (>=%uu s)\n",
-                         names[h], b, hist[b], 1u << b);
+                snprintf(line, sizeof(line), "[CR203]   %s[%02d] %8d  (>=%d us)\n",
+                         names[h], b, (int)hist[b], (int)(1u << b));
                 cr203_emit_line(fp, line);
             }
     }
@@ -368,15 +372,15 @@ static void cr203_dump_body(FILE *fp)
             cr203_emit_line(fp, line);
             continue;
         }
-        snprintf(line, sizeof(line), "[CR203] %s: n=%u p50<%uus p99<%uus\n", dnames[h], n,
-                 (unsigned) cr203_pctl(dh[h], n, 50),
-                 (unsigned) cr203_pctl(dh[h], n, 99));
+        snprintf(line, sizeof(line), "[CR203] %s: n=%d p50<%d us p99<%d us\n", dnames[h], (int)n,
+                 (int) cr203_pctl(dh[h], n, 50),
+                 (int) cr203_pctl(dh[h], n, 99));
         cr203_emit_line(fp, line);
         for (int b = 0; b < 24; b++)
             if (dh[h][b])
             {
-                snprintf(line, sizeof(line), "[CR203]   %s[%02d] %8u  (>=%uu s)\n",
-                         dnames[h], b, dh[h][b], 1u << b);
+                snprintf(line, sizeof(line), "[CR203]   %s[%02d] %8d  (>=%d us)\n",
+                         dnames[h], b, (int)dh[h][b], (int)(1u << b));
                 cr203_emit_line(fp, line);
             }
     }

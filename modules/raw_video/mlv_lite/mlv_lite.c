@@ -4095,8 +4095,8 @@ abort_and_check_early_stop:
     {
         int cr203_st = lossless_diag_export();
         if (cr203_st == 1)
-            NotifyBox(3000, "CR203 dump written [%s] (attempts %u, stop_msgs %u)",
-                      lossless_diag_route_desc(), lossless_diag_attempts(), lossless_diag_stop_msgs());
+            NotifyBox(3000, "CR203 dump written [%s] (attempts %d, stop_msgs %d)",
+                      lossless_diag_route_desc(), (int)lossless_diag_attempts(), (int)lossless_diag_stop_msgs());
         else if (cr203_st == 0)
             NotifyBox(8000, "CR203 dump FAILED: all FIO routes refused (ML/ + DCIM/)");
     }
@@ -4322,8 +4322,8 @@ static MENU_SELECT_FUNC(cr203_export_menu)
      * Runs in menu (main-task) context: printf/FIO/NotifyBox all proven here. */
     int st = lossless_diag_export();
     if (st == 1)
-        NotifyBox(4000, "CR203 dump written [%s] (attempts %u, stop_msgs %u)",
-                  lossless_diag_route_desc(), lossless_diag_attempts(), lossless_diag_stop_msgs());
+        NotifyBox(4000, "CR203 dump written [%s] (attempts %d, stop_msgs %d)",
+                  lossless_diag_route_desc(), (int)lossless_diag_attempts(), (int)lossless_diag_stop_msgs());
     else if (st == 0)
         NotifyBox(8000, "CR203 dump FAILED: all FIO routes refused (ML/ + DCIM/)");
     else

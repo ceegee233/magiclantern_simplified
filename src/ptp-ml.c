@@ -15,6 +15,42 @@
 #include "lens.h"
 #include "version.h"
 
+/* ============================================================================
+ * ML600D-PTP02 portability notes (2026-12-24; see
+ * evidence/ML600D-PTP02/PTP02_PORT_NOTES.md):
+ *  - menu_get_root() is defined in src/menu.c but was never exported in a
+ *    header; declare it locally instead of touching menu.h.
+ *  - The legacy SmallAlloc/SmallFree helpers are gone (src/mem.h maps them to
+ *    "please use malloc/free"); this file now uses malloc/free directly.
+ *  - Upstream menu_find_by_id() is removed in current trees (menus are keyed
+ *    by name, entries carry no id field). The menu subcommands are therefore
+ *    redefined additively to ROOT-MENU-INDEX / ENTRY-INDEX navigation and
+ *    PTP_ML_VERSION_MINOR is bumped to 2. Old id-based semantics were never
+ *    functional on current trees (uninitialised pointers upstream).
+ *  - SetMenu change-type 3 (direct MEM(priv) write) is retained verbatim from
+ *    upstream but MUST NOT be exposed by host tooling without approval.
+ * ==========================================================================*/
+
+extern struct menu * menu_get_root(void);
+
+static struct menu * ptp_menu_by_index( int index )
+{
+	struct menu * m = menu_get_root();
+	int i;
+	if ( index < 0 ) return NULL;
+	for ( i = 0 ; m && i < index ; i++ ) m = m->next;
+	return ( i == index ) ? m : NULL;
+}
+
+static struct menu_entry * ptp_entry_by_index( struct menu * m, int index )
+{
+	struct menu_entry * e = m ? m->children : NULL;
+	int i;
+	if ( !m || index < 0 ) return NULL;
+	for ( i = 0 ; e && i < index ; i++ ) e = e->next;
+	return ( i == index ) ? e : NULL;
+}
+
 static void fill_uint32(char* data, uint32_t value) {
 	uint8_t* d = (uint8_t*)data;
 	*d = value & 0xFF; value >>= 8; d++;
@@ -143,7 +179,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
 					size += 8 + strlen(m->name);
 				}
 				m = menu_get_root();
-				data = SmallAlloc(size);
+				data = malloc(size);
 				if (!data) {
 					msg.id = PTP_RC_GeneralError;
 					break;
@@ -162,28 +198,30 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
 				if ( !send_ptp_data(context, data, size ) ) {
 					msg.id = PTP_RC_GeneralError;
 				}
-				SmallFree(data);
+				free(data);
 			}
 			break;
 		case PTP_ML_GetMenuStructs:
 			{
+				/* PTP02 proto 0.2: param2 = root-menu index (0-based). */
+				struct menu * menu = ptp_menu_by_index( param2 );
 				struct menu_entry *m, *m2;
 				char *data, *dptr;
 				int size = 0;
 				msg.param_count = 0;
 
-				/* ToDo: replacement    m = menu_find_by_id(param2); */
-				if (!m) {
+				if (!menu) {
 					msg.id = PTP_RC_GeneralError;
 					break;
 				}
+				m = menu->children;
 				m2 = m;
 
 				for ( ; m2 ; m2 = m2->next ) {
 					size += menu_data_size(m2);
 				}
 				m2 = m;
-				data = SmallAlloc(size);
+				data = malloc(size);
 				if (!data) {
 					msg.id = PTP_RC_GeneralError;
 					break;
@@ -196,23 +234,24 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
 				if ( !send_ptp_data(context, data, size ) ) {
 					msg.id = PTP_RC_GeneralError;
 				}
-				SmallFree(data);
+				free(data);
 			}
 			break;
 		case PTP_ML_GetMenuStruct:
 			{
-				struct menu_entry *m;
+				/* PTP02 proto 0.2: param2 = root-menu index, param3 = entry index. */
+				struct menu * menu = ptp_menu_by_index( param2 );
+				struct menu_entry *m = ptp_entry_by_index( menu, param3 );
 				char *data;
 				int size = 0;
 				msg.param_count = 0;
 
-				/* ToDo: replacement    m = menu_find_by_id(param2); */
 				if (!m) {
 					msg.id = PTP_RC_GeneralError;
 					break;
 				}
 				size = menu_data_size(m);
-				data = SmallAlloc(size);
+				data = malloc(size);
 				if (!data) {
 					msg.id = PTP_RC_GeneralError;
 					break;
@@ -222,39 +261,44 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
 				if ( !send_ptp_data(context, data, size ) ) {
 					msg.id = PTP_RC_GeneralError;
 				}
-				SmallFree(data);
+				free(data);
 			}
 			break;
 
 		case PTP_ML_SetMenu:
 			{
+				/* PTP02 proto 0.2: param2 = root-menu index, param3 = entry index,
+				 * param4 = change type (0 inc / 1 dec / 2 Q / 3 direct value),
+				 * param5 = new value (type 3 only). */
+				struct menu * menu = ptp_menu_by_index( param2 );
 				struct menu_entry *entry;
-				/* ToDo: replacement    entry = menu_find_by_id(param2); */
-                
+				int change_type = param4;
+
 				msg.param_count = 0;
+				entry = ptp_entry_by_index( menu, param3 );
 				if (!entry) {
 					msg.id = PTP_RC_GeneralError;
 					break;
 				}
 
-				if(param3 == 1) // decrement
+				if(change_type == 1) // decrement
 				{
 					//if( entry->select_reverse ) entry->select_reverse( entry->priv, -1 );
 					//else 
                     if (entry->select) entry->select( entry->priv, -1);
 					else menu_numeric_toggle(entry->priv, -1, entry->min, entry->max);
 				}
-				else if (param3 == 2) // Q
+				else if (change_type == 2) // Q
 				{
 					if ( entry->select_Q ) entry->select_Q( entry->priv, 1);
 				}
-				else if (param3 == 0) // increment
+				else if (change_type == 0) // increment
 				{
 					if( entry->select ) entry->select( entry->priv, 1);
 					else menu_numeric_toggle(entry->priv, 1, entry->min, entry->max);
 				}
-				else if (param3 == 3) {
-					if (entry->priv) MEM(entry->priv) = param4;
+				else if (change_type == 3) {
+					if (entry->priv) MEM(entry->priv) = param5;
 				}
 				msg.param_count = 1;
 				if (entry->priv) msg.param[0] = MEM(entry->priv); else msg.param[0] = -1;

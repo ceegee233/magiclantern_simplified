@@ -5,7 +5,12 @@
 // only included by ptp.c (which already checks this before including ptp.h)
 
 #define PTP_ML_VERSION_MAJOR 0  // increase only with backwards incompatible changes (and reset minor)
-#define PTP_ML_VERSION_MINOR 1  // increase with extensions of functionality
+#define PTP_ML_VERSION_MINOR 2  // increase with extensions of functionality
+                                // 0.2 (ML600D-PTP02): menu subcommands redefined to index-based
+                                //   navigation (GetMenuStructs P1=menu idx; GetMenuStruct P1=menu idx
+                                //   P2=entry idx; SetMenu P2=menu idx P3=entry idx P4=change type
+                                //   P5=value). Upstream id-based semantics were non-functional on
+                                //   current trees. Portability: malloc/free, local menu_get_root decl.
 
 #define PTP_ML_CODE 0xA1E8      // ALEX in hexa
 
